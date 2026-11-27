@@ -1,3 +1,5 @@
+from unittest import mock
+
 from catsyncd.cli import _compact_status_payload
 from catsyncd.config import Config
 
@@ -12,7 +14,8 @@ def test_compact_status_has_no_paths_or_secrets(tmp_path):
         allow_writes=False,
         allow_deletes=False,
     )
-    payload = _compact_status_payload(cfg)
+    with mock.patch("catsyncd.cli._daemon_active", return_value=False):
+        payload = _compact_status_payload(cfg)
     blob = str(payload)
     assert "client_secret" not in blob
     assert "token.json" not in blob

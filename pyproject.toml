@@ -1,6 +1,6 @@
 [project]
 name = "catsyncd"
-version = "0.5.1"
+version = "2.0.1"
 description = "Catsync Google Drive sync daemon for Omarchy"
 requires-python = ">=3.10"
 dependencies = []

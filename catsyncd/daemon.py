@@ -40,6 +40,7 @@ class CatsyncDaemon:
         backoff = INITIAL_BACKOFF_SECONDS
         while not self.stop_requested:
             engine = SyncEngine(self.config, should_stop=lambda: self.stop_requested)
+            started_at = time.monotonic()
             try:
                 engine.run_forever(write_status)
                 return
@@ -47,6 +48,8 @@ class CatsyncDaemon:
                 write_status({}, phase="stopped")
                 return
             except RETRYABLE_ERRORS as exc:
+                if time.monotonic() - started_at > 60:
+                    backoff = INITIAL_BACKOFF_SECONDS
                 phase = _retry_phase(exc)
                 wait = _retry_wait(exc, backoff)
                 write_status(
@@ -156,7 +159,9 @@ def _write_status(
             "recent": recent,
         },
     }
-    status_path.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp_path = status_path.with_name(f".{status_path.name}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp_path.replace(status_path)
 
 
 def _previous_recent_activity(config: Config) -> list[dict]:

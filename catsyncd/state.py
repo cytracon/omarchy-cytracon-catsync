@@ -78,13 +78,25 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path)
+        self.db = sqlite3.connect(self.path, timeout=10.0)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=10000")
         self.db.executescript(SCHEMA)
         self._migrate()
 
     def close(self) -> None:
         self.db.close()
+
+    def vacuum(self) -> None:
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        self.db.execute("VACUUM")
+
+    def incremental_vacuum(self, pages: int = 200) -> None:
+        try:
+            self.db.execute(f"PRAGMA incremental_vacuum({int(pages)})")
+        except sqlite3.Error:
+            pass
 
     def _migrate(self) -> None:
         self._ensure_column("local_entries", "md5", "TEXT")

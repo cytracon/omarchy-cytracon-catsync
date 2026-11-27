@@ -127,11 +127,18 @@ class InotifyWatcher:
         return True
 
     def remove_dir(self, path: Path) -> None:
-        wd = self._dir_to_wd.pop(path, None)
-        if wd is None:
-            return
-        self._wd_to_dir.pop(wd, None)
-        self._libc.inotify_rm_watch(self.fd, wd)
+        """Remove watches for path and all watched descendants (prevents stale paths after dir moves)."""
+        to_remove = [
+            watched
+            for watched in list(self._dir_to_wd)
+            if watched == path or path in watched.parents
+        ]
+        for watched in to_remove:
+            wd = self._dir_to_wd.pop(watched, None)
+            if wd is None:
+                continue
+            self._wd_to_dir.pop(wd, None)
+            self._libc.inotify_rm_watch(self.fd, wd)
 
     def has_events(self) -> bool:
         return not self.events.empty()

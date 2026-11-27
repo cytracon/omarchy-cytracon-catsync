@@ -120,6 +120,9 @@ def apply_local_fs_event(
     hash_limit_bytes: int,
     sync_symlinks: bool = False,
     src_path: str | None = None,
+    ignore_patterns: Iterable[str] = (),
+    selective_sync_paths: Iterable[str] = (),
+    excluded_sync_paths: Iterable[str] = (),
 ) -> None:
     rel = (rel or "").strip("/")
     if event_kind == "deleted" and rel:
@@ -128,15 +131,29 @@ def apply_local_fs_event(
     if event_kind == "moved" and src_path:
         drop_local_tree(local_by_path, src_path.strip("/"))
     if event_kind in {"created", "modified", "moved"} and rel:
+        if not sync_path_allowed(rel, ignore_patterns, selective_sync_paths, excluded_sync_paths):
+            drop_local_tree(local_by_path, rel)
+            return
         entry = local_entry_from_path(root, rel, hash_limit_bytes, local_by_path, sync_symlinks)
         if entry is None:
             drop_local_tree(local_by_path, rel)
             return
         local_by_path[rel] = entry
         if entry.kind == "folder":
-            for child in scan_local(root / rel, hash_limit_bytes, (), (), (), sync_symlinks, ()):
-                local_by_path[f"{rel}/{child.path}"] = LocalEntry(
-                    f"{rel}/{child.path}",
+            for child in scan_local(
+                root / rel,
+                hash_limit_bytes,
+                ignore_patterns,
+                (),
+                (),
+                sync_symlinks,
+                (),
+            ):
+                full_rel = f"{rel}/{child.path}"
+                if not sync_path_allowed(full_rel, ignore_patterns, selective_sync_paths, excluded_sync_paths):
+                    continue
+                local_by_path[full_rel] = LocalEntry(
+                    full_rel,
                     child.kind,
                     child.size,
                     child.mtime_ns,

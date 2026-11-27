@@ -524,12 +524,16 @@ class ConflictDialog(Gtk.Dialog):
         return box
 
     def _populate(self) -> None:
-        self.store.clear()
         state = State(self.cfg.db_path)
         try:
             actions = state.conflict_actions()
         finally:
             state.close()
+        sig = [(a.action, a.path, a.reason, a.remote_id) for a in actions]
+        if getattr(self, "_last_conflict_sig", None) == sig:
+            return
+        self._last_conflict_sig = sig
+        self.store.clear()
         for action in actions:
             status = "manual" if action.action == "conflict_review" else "resolvable"
             local_mtime = action.local.mtime_ns if action.local else None

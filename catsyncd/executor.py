@@ -35,6 +35,7 @@ def execute_plan(
     max_actions: int | None = None,
     should_stop: Callable[[], bool] | None = None,
     progress_callback: Callable[[ExecuteResult, int, int, PlanAction, str], None] | None = None,
+    google_docs_mode: str = "placeholder",
 ) -> ExecuteResult:
     root = sync_root.expanduser().resolve()
     local_by_path = {item.path: item for item in local_entries}
@@ -65,13 +66,17 @@ def execute_plan(
             if action.action == "index_update" or action.action == "index_remove":
                 result.skipped.append(f"{action.action}:{action.path}")
             elif action.action == "download_create":
-                _download(root, drive, action.remote, replace=False)
-                result.executed.append(f"download_create:{action.path}")
-                executed_count += 1
+                if _download(root, drive, action.remote, replace=False, google_docs_mode=google_docs_mode):
+                    result.executed.append(f"download_create:{action.path}")
+                    executed_count += 1
+                else:
+                    result.skipped.append(f"google_doc_skipped:{action.path}")
             elif action.action == "download_update":
-                _download(root, drive, action.remote, replace=True)
-                result.executed.append(f"download_update:{action.path}")
-                executed_count += 1
+                if _download(root, drive, action.remote, replace=True, google_docs_mode=google_docs_mode):
+                    result.executed.append(f"download_update:{action.path}")
+                    executed_count += 1
+                else:
+                    result.skipped.append(f"google_doc_skipped:{action.path}")
             elif action.action == "upload_create":
                 if action.local is None:
                     raise ExecuteError("upload_create missing local entry")
@@ -119,7 +124,7 @@ def execute_plan(
                     result.executed.append(f"remote_trash:{action.path}")
                     executed_count += 1
             elif action.action == "conflict_copy_local":
-                _write_remote_conflict_copy(root, drive, action.remote)
+                _write_remote_conflict_copy(root, drive, action.remote, google_docs_mode=google_docs_mode)
                 result.executed.append(f"conflict_copy_local:{action.path}")
                 executed_count += 1
             elif action.action == "conflict_review":
@@ -164,32 +169,56 @@ def _would_execute(action: PlanAction, allow_deletes: bool) -> bool:
     return False
 
 
-def _download(root: Path, drive: DriveClient, remote: RemoteEntry | None, replace: bool) -> None:
+def _download(
+    root: Path,
+    drive: DriveClient,
+    remote: RemoteEntry | None,
+    replace: bool,
+    google_docs_mode: str = "placeholder",
+) -> bool:
     if remote is None:
         raise ExecuteError("download missing remote entry")
     target = _safe_target(root, remote.path)
     if remote.kind == "folder":
         target.mkdir(parents=True, exist_ok=True)
-        return
+        return True
     if target.exists() and not replace:
         # Already on disk; bind the ID. Do not write a conflict copy just
         # because the local scan missed the path this tick.
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
+        return True
     if remote.mime_type in GOOGLE_DOC_EXTENSIONS:
-        data = google_doc_placeholder(remote).encode()
-    else:
+        if google_docs_mode == "skip":
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, google_doc_placeholder(remote).encode())
+        return True
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.catsync-tmp"
+    try:
+        if hasattr(drive, "download_to_file"):
+            drive.download_to_file(remote.id, tmp)
+        else:
+            tmp.write_bytes(drive.download_bytes(remote.id))
+        os.replace(tmp, target)
+    except DriveError as exc:
         try:
-            data = drive.download_bytes(remote.id)
-        except DriveError as exc:
-            if "fileNotDownloadable" in str(exc):
-                # Textdatei, die auf Drive als Google-Docs-Objekt liegt.
-                # Statt dauerhaft zu scheitern, legen wir den bekannten
-                # Placeholder an; der Inhalt ist ueber den Link erreichbar.
-                data = google_doc_placeholder(remote).encode()
-            else:
-                raise
-    _atomic_write(target, data)
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if "fileNotDownloadable" in str(exc):
+            if google_docs_mode == "skip":
+                return False
+            # Textdatei, die auf Drive als Google-Docs-Objekt liegt.
+            _atomic_write(target, google_doc_placeholder(remote).encode())
+            return True
+        raise
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def _upload_create(
@@ -269,19 +298,42 @@ def _local_trash(root: Path, rel_path: str) -> None:
     os.replace(source, target)
 
 
-def _write_remote_conflict_copy(root: Path, drive: DriveClient, remote: RemoteEntry | None) -> None:
+def _write_remote_conflict_copy(
+    root: Path,
+    drive: DriveClient,
+    remote: RemoteEntry | None,
+    google_docs_mode: str = "placeholder",
+) -> None:
     if remote is None or remote.kind == "folder":
         return
+    base = _safe_target(root, remote.path)
+    base.parent.mkdir(parents=True, exist_ok=True)
     if remote.mime_type in GOOGLE_DOC_EXTENSIONS:
+        if google_docs_mode == "skip":
+            return
         data = google_doc_placeholder(remote).encode()
-    else:
-        data = drive.download_bytes(remote.id)
-    # Content-derived name: every machine creates the same conflict file for
-    # the same remote content, so 3-way sync converges instead of multiplying.
-    digest = hashlib.md5(data).hexdigest()
-    target = _conflict_path(_safe_target(root, remote.path), "remote", content_hash=digest)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(target, data)
+        digest = hashlib.md5(data).hexdigest()
+        target = _conflict_path(base, "remote", content_hash=digest)
+        _atomic_write(target, data)
+        return
+    tmp = base.parent / f".{base.name}.catsync-conflict-tmp"
+    try:
+        if hasattr(drive, "download_to_file"):
+            digest = drive.download_to_file(remote.id, tmp)
+        else:
+            data = drive.download_bytes(remote.id)
+            digest = hashlib.md5(data).hexdigest()
+            tmp.write_bytes(data)
+        # Content-derived name: every machine creates the same conflict file for
+        # the same remote content, so 3-way sync converges instead of multiplying.
+        target = _conflict_path(base, "remote", content_hash=digest)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _ensure_remote_folder_path(drive: DriveClient, parent_path: str, remote_folder_ids: dict[str, str]) -> str:

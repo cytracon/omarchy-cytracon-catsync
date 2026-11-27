@@ -44,6 +44,28 @@ class DriveClient:
     access_token: str
     include_shared_drives: bool = False
     refresh_access_token: Callable[[], str] | None = None
+    upload_limit_kbps: int = 0
+    download_limit_kbps: int = 0
+    proxy_mode: str = "system"
+    proxy_host: str = ""
+    proxy_port: int = 0
+
+    def _opener(self) -> urllib.request.OpenerDirector | None:
+        if self.proxy_mode == "none":
+            return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if self.proxy_mode == "manual" and self.proxy_host:
+            host = self.proxy_host.strip()
+            proxy = f"http://{host}:{self.proxy_port}" if self.proxy_port else f"http://{host}"
+            return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        return None
+
+    def _throttle(self, nbytes: int, limit_kbps: int, started: float) -> None:
+        if limit_kbps <= 0 or nbytes <= 0:
+            return
+        expected = nbytes / (limit_kbps * 1024.0)
+        delay = expected - (time.monotonic() - started)
+        if delay > 0:
+            time.sleep(min(delay, 10.0))
 
     def iter_files(self) -> Iterator[dict[str, Any]]:
         page_token: str | None = None
@@ -164,6 +186,31 @@ class DriveClient:
                 timeout=120,
             ) as response:
                 return response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")
+            raise DriveError(f"Drive download HTTP {exc.code}: {detail}") from exc
+
+    def download_to_file(self, file_id: str, dest: Path, *, chunk_size: int = 1024 * 1024) -> str:
+        """Stream file directly to dest without buffering entire payload in RAM. Returns MD5 hex."""
+        import hashlib
+
+        md5 = hashlib.md5()
+        started = time.monotonic()
+        total = 0
+        try:
+            with self._urlopen_authorized(
+                lambda: urllib.request.Request(f"{DRIVE_API}/files/{urllib.parse.quote(file_id)}?alt=media"),
+                timeout=120,
+            ) as response, dest.open("wb") as handle:
+                while True:
+                    chunk = response.read(chunk_size)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    md5.update(chunk)
+                    total += len(chunk)
+                    self._throttle(total, self.download_limit_kbps, started)
+            return md5.hexdigest()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")
             raise DriveError(f"Drive download HTTP {exc.code}: {detail}") from exc
@@ -292,6 +339,7 @@ class DriveClient:
 
         start = 0
         stalled_attempts = 0
+        started = time.monotonic()
         with file_path.open("rb") as handle:
             while start < size:
                 handle.seek(start)
@@ -301,6 +349,7 @@ class DriveClient:
                 end = start + len(chunk) - 1
                 content_range = f"bytes {start}-{end}/{size}"
                 response = self._put_resumable_chunk(session_uri, chunk, content_range, mime_type, start)
+                self._throttle(end + 1, self.upload_limit_kbps, started)
                 if response.final:
                     return response.payload
                 next_start = response.committed_end + 1
@@ -375,6 +424,9 @@ class DriveClient:
             request = make_request()
             request.add_header("Authorization", f"Bearer {self.access_token}")
             try:
+                opener = self._opener()
+                if opener is not None:
+                    return opener.open(request, timeout=timeout)
                 return urllib.request.urlopen(request, timeout=timeout)
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and self.refresh_access_token is not None and attempt == 0:

@@ -258,6 +258,9 @@ class SyncEngine:
                 self.config.hash_limit_bytes,
                 self.config.sync_symlinks,
                 event.src_path,
+                ignore_patterns=self.config.ignore_patterns,
+                selective_sync_paths=self.config.selective_sync_paths,
+                excluded_sync_paths=self.config.excluded_sync_paths,
             )
             self.pending_events.append(
                 KernelEvent(event.kind, event.path, src_path=event.src_path, is_dir=event.is_dir)
@@ -577,6 +580,7 @@ class SyncEngine:
                     max_actions=max_actions,
                     should_stop=self.should_stop,
                     progress_callback=progress,
+                    google_docs_mode=self.config.google_docs_mode,
                 )
             finally:
                 self.busy_paths = set()
@@ -707,6 +711,7 @@ class SyncEngine:
             state.set_meta("recent_local_deletes", json.dumps(sorted(self.recent_local_deletes)[-2000:]))
             for key, value in summarize(actions).items():
                 state.set_meta(f"last_plan_{key}", str(value))
+            state.incremental_vacuum(200)
         finally:
             state.close()
 
@@ -754,4 +759,13 @@ def _drive_client(config: Config) -> DriveClient:
             raise AuthError("Token refresh did not return an access_token")
         return str(token_value)
 
-    return DriveClient(token, include_shared_drives=config.include_shared_drives, refresh_access_token=refresh)
+    return DriveClient(
+        token,
+        include_shared_drives=config.include_shared_drives,
+        refresh_access_token=refresh,
+        upload_limit_kbps=config.upload_limit_kbps,
+        download_limit_kbps=config.download_limit_kbps,
+        proxy_mode=config.proxy_mode,
+        proxy_host=config.proxy_host,
+        proxy_port=config.proxy_port,
+    )
