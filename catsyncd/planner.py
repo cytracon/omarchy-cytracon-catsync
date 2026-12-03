@@ -128,16 +128,16 @@ def record_from_delete_action(action: PlanAction) -> SyncRecord | None:
 def checkpoint_local_entries(
     local_entries: Iterable[LocalEntry],
     actions: Iterable[PlanAction],
-    executed: Iterable[str] = (),
+    executed: Iterable[str] | None = None,
 ) -> list[LocalEntry]:
     """Keep last-seen local paths, including files just downloaded this pass."""
     by_path = {entry.path: entry for entry in local_entries}
-    executed_set = set(executed)
+    executed_set = None if executed is None else set(executed)
     for action in actions:
         if action.action not in {"download_create", "download_update"}:
             continue
         marker = f"{action.action}:{action.path}"
-        if executed_set and marker not in executed_set:
+        if executed_set is not None and marker not in executed_set:
             continue
         if action.path in by_path:
             continue
@@ -188,29 +188,115 @@ def last_seen_remote_for_deletes(
 def records_from_executed(
     records: Iterable[SyncRecord],
     actions: Iterable[PlanAction],
-    executed: Iterable[str] = (),
+    executed: Iterable[str] | None = None,
     local_after: dict[str, LocalEntry] | None = None,
+    updated_remote: dict[str, RemoteEntry] | None = None,
+    moved_remote: dict[str, RemoteEntry] | None = None,
 ) -> list[SyncRecord]:
-    """Bind Drive IDs as soon as a pair is known, not after the next full scan.
+    """Bind and update Drive IDs immediately after actions execute.
 
-    ``local_after`` carries the actual on-disk state after downloads/uploads
-    (freshly stat-ed). For download actions the record MUST reflect the newly
-    written file, otherwise the next tick sees a spurious local change and
-    uploads the same content back (ping-pong).
+    Handles downloads, uploads (with fresh Drive md5/modifiedTime), moves
+    (including descendant path rewrites for moved folders), and deletes
+    (removing trashed/deleted bindings immediately so stale records cannot
+    resurrect deleted files on the next tick).
     """
     by_id = {record.remote_id: record for record in records}
-    executed_set = set(executed)
+    executed_set = None if executed is None else set(executed)
     local_after = local_after or {}
+    updated_remote = updated_remote or {}
+    moved_remote = moved_remote or {}
+
+    def _is_executed(marker: str) -> bool:
+        return executed_set is None or marker in executed_set
+
     for action in actions:
+        if action.action in {"remote_trash", "local_delete"}:
+            marker = f"{action.action}:{action.path}"
+            if not _is_executed(marker):
+                continue
+            target_id = action.remote_id or (action.remote.id if action.remote else None)
+            removed_record = by_id.pop(target_id, None) if target_id else None
+            is_folder = (
+                (removed_record is not None and removed_record.kind == "folder")
+                or (action.remote is not None and action.remote.kind == "folder")
+                or (action.local is not None and action.local.kind == "folder")
+            )
+            if action.action == "remote_trash" and is_folder and action.path:
+                prefix = f"{action.path.strip('/')}/"
+                for rid, rec in list(by_id.items()):
+                    if rec.local_path.startswith(prefix) or rec.remote_path.startswith(prefix):
+                        by_id.pop(rid, None)
+            continue
+
+        if action.action in {"remote_move", "local_move"}:
+            src = (action.source_path or "").strip("/")
+            dst = (action.target_path or action.path or "").strip("/")
+            marker = f"{action.action}:{action.source_path}->{action.target_path}"
+            if not src or not dst or not _is_executed(marker):
+                continue
+            target_id = action.remote_id or (action.remote.id if action.remote else None)
+            rec = by_id.get(target_id) if target_id else None
+            if rec is None:
+                rec = next((r for r in by_id.values() if r.local_path == src or r.remote_path == src), None)
+            if rec is not None:
+                fresh_remote = moved_remote.get(dst)
+                fresh_local = local_after.get(dst)
+                by_id[rec.remote_id] = SyncRecord(
+                    local_path=dst,
+                    remote_id=rec.remote_id,
+                    remote_path=dst,
+                    kind=rec.kind,
+                    local_md5=fresh_local.md5 if fresh_local else rec.local_md5,
+                    remote_md5=fresh_remote.md5 if fresh_remote and fresh_remote.md5 else rec.remote_md5,
+                    local_size=fresh_local.size if fresh_local else rec.local_size,
+                    remote_size=fresh_remote.size if fresh_remote and fresh_remote.size is not None else rec.remote_size,
+                    local_mtime_ns=fresh_local.mtime_ns if fresh_local else rec.local_mtime_ns,
+                    remote_modified_time=(
+                        fresh_remote.modified_time
+                        if fresh_remote and fresh_remote.modified_time
+                        else rec.remote_modified_time
+                    ),
+                )
+                if rec.kind == "folder":
+                    old_prefix = f"{src}/"
+                    for rid, child in list(by_id.items()):
+                        if rid == rec.remote_id:
+                            continue
+                        if child.local_path.startswith(old_prefix) or child.remote_path.startswith(old_prefix):
+                            new_local_path = (
+                                f"{dst}/{child.local_path[len(old_prefix):]}"
+                                if child.local_path.startswith(old_prefix)
+                                else child.local_path
+                            )
+                            new_remote_path = (
+                                f"{dst}/{child.remote_path[len(old_prefix):]}"
+                                if child.remote_path.startswith(old_prefix)
+                                else child.remote_path
+                            )
+                            by_id[rid] = SyncRecord(
+                                local_path=new_local_path,
+                                remote_id=child.remote_id,
+                                remote_path=new_remote_path,
+                                kind=child.kind,
+                                local_md5=child.local_md5,
+                                remote_md5=child.remote_md5,
+                                local_size=child.local_size,
+                                remote_size=child.remote_size,
+                                local_mtime_ns=child.local_mtime_ns,
+                                remote_modified_time=child.remote_modified_time,
+                            )
+            continue
+
         if action.action not in {"download_create", "download_update", "upload_update", "index_update"}:
             continue
         marker = f"{action.action}:{action.path}"
-        if action.action != "index_update" and executed_set and marker not in executed_set:
+        if action.action != "index_update" and not _is_executed(marker):
             continue
-        remote = action.remote
+        remote = updated_remote.get(action.path) if action.action == "upload_update" else None
+        remote = remote or action.remote
         if remote is None:
             continue
-        if action.action in {"download_create", "download_update"} and action.path in local_after:
+        if action.action in {"download_create", "download_update", "upload_update"} and action.path in local_after:
             local = local_after[action.path]
         else:
             local = action.local or LocalEntry(
@@ -237,6 +323,9 @@ def tombstones_from_actions(
     stamp = int(time.time()) if now is None else now
     for action in actions:
         if action.action in {"remote_trash", "local_delete"}:
+            marker = f"{action.action}:{action.path}"
+            if executed_set is not None and marker not in executed_set:
+                continue
             remote = action.remote
             local = action.local
             by_path[action.path] = DeleteTombstone(
@@ -255,6 +344,47 @@ def tombstones_from_actions(
             continue
         by_path.pop(action.path, None)
     return list(by_path.values())
+
+
+def path_in_deleted_set(path: str, deleted_paths: Iterable[str]) -> bool:
+    """Return True if path or any ancestor directory is in deleted_paths."""
+    rel = (path or "").strip("/")
+    if not rel:
+        return False
+    deleted = deleted_paths if isinstance(deleted_paths, (set, frozenset, dict)) else set(deleted_paths)
+    if not deleted:
+        return False
+    if rel in deleted:
+        return True
+    parts = rel.split("/")
+    for idx in range(1, len(parts)):
+        if "/".join(parts[:idx]) in deleted:
+            return True
+    return False
+
+
+def tombstone_blocks_download(
+    remote: RemoteEntry,
+    tombstones_by_id: dict[str, DeleteTombstone],
+    tombstones_by_path: dict[str, DeleteTombstone],
+) -> bool:
+    """Block re-downloading a deleted Drive object unless Drive has a newer revision."""
+    tombstone = tombstones_by_id.get(remote.id) or tombstones_by_path.get(remote.path)
+    if tombstone is None:
+        return False
+    if tombstone.remote_id and remote.id == tombstone.remote_id:
+        if remote.md5 and tombstone.remote_md5 and remote.md5 != tombstone.remote_md5:
+            return False
+        if (
+            remote.modified_time
+            and tombstone.remote_modified_time
+            and remote.modified_time > tombstone.remote_modified_time
+        ):
+            return False
+        return True
+    if remote.md5 and tombstone.remote_md5 and remote.md5 == tombstone.remote_md5:
+        return True
+    return False
 
 
 def _parent_confirmed_folder(path: str, confirmed_folders: set[str]) -> bool:
@@ -339,7 +469,7 @@ def _plan_record(
         return [PlanAction("local_delete", local.path, "remote deleted", local, None, remote_id=record.remote_id)]
 
     if local is None:
-        if remote.path not in recent_local_deletes and record.local_path not in recent_local_deletes:
+        if not path_in_deleted_set(remote.path, recent_local_deletes) and not path_in_deleted_set(record.local_path, recent_local_deletes):
             return [PlanAction("download_create", remote.path, "missing local; take remote", None, remote, remote_id=remote.id)]
         if remote_changed:
             if conflict_policy == "prefer_local":
@@ -376,6 +506,8 @@ def _plan_record(
     if local_changed:
         return [PlanAction("upload_update", local.path, "local changed", local, remote, remote_id=remote.id)]
     if remote_changed:
+        if not _is_google_workspace(remote) and local.md5 and remote.md5 and local.md5 == remote.md5:
+            return [PlanAction("index_update", local.path, "remote metadata updated; content unchanged", local, remote, remote_id=remote.id)]
         return [PlanAction("download_update", remote.path, "remote changed", local, remote, remote_id=remote.id)]
     if local_moved and remote_moved and local.path == remote.path:
         return [PlanAction("index_update", local.path, "both sides moved to same path", local, remote, remote_id=remote.id)]

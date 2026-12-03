@@ -441,6 +441,121 @@ class State:
                 ],
             )
 
+    def persist_snapshot(
+        self,
+        *,
+        local_entries: Iterable[LocalEntry],
+        remote_entries: Iterable[RemoteEntry],
+        actions: Iterable[PlanAction],
+        records: Iterable[SyncRecord],
+        tombstones: Iterable[DeleteTombstone],
+        meta: dict[str, str],
+    ) -> None:
+        """Atomically persist all sync tables and metadata (including changes_page_token) in one transaction."""
+        now = int(time.time())
+        with self.db:
+            self.db.execute("DELETE FROM local_entries")
+            self.db.executemany(
+                """
+                INSERT INTO local_entries(path,kind,size,mtime_ns,md5,sha256,scan_time)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                [(e.path, e.kind, e.size, e.mtime_ns, e.md5, e.sha256, now) for e in local_entries],
+            )
+            self.db.execute("DELETE FROM remote_entries")
+            self.db.executemany(
+                """
+                INSERT INTO remote_entries(id,path,name,kind,mime_type,parents_json,trashed,modified_time,md5,size,web_view_link,scan_time)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                [
+                    (
+                        e.id,
+                        e.path,
+                        e.name,
+                        e.kind,
+                        e.mime_type,
+                        json.dumps(e.parents),
+                        int(e.trashed),
+                        e.modified_time,
+                        e.md5,
+                        e.size,
+                        e.web_view_link,
+                        now,
+                    )
+                    for e in remote_entries
+                ],
+            )
+            self.db.execute("DELETE FROM plan_actions")
+            self.db.executemany(
+                """
+                INSERT INTO plan_actions(action,path,reason,local_json,remote_json,remote_id,created_at)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                [
+                    (
+                        a.action,
+                        a.path,
+                        a.reason,
+                        _json_dataclass(a.local),
+                        _json_dataclass(a.remote),
+                        a.remote_id,
+                        now,
+                    )
+                    for a in actions
+                ],
+            )
+            self.db.execute("DELETE FROM sync_records")
+            self.db.executemany(
+                """
+                INSERT OR REPLACE INTO sync_records(
+                  remote_id,local_path,remote_path,kind,local_md5,remote_md5,local_size,remote_size,local_mtime_ns,remote_modified_time,updated_at
+                )
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                [
+                    (
+                        r.remote_id,
+                        r.local_path,
+                        r.remote_path,
+                        r.kind,
+                        r.local_md5,
+                        r.remote_md5,
+                        r.local_size,
+                        r.remote_size,
+                        r.local_mtime_ns,
+                        r.remote_modified_time,
+                        now,
+                    )
+                    for r in records
+                ],
+            )
+            self.db.execute("DELETE FROM delete_tombstones")
+            self.db.executemany(
+                """
+                INSERT OR REPLACE INTO delete_tombstones(
+                  path,remote_id,remote_md5,remote_size,remote_modified_time,deleted_at
+                )
+                VALUES(?,?,?,?,?,?)
+                """,
+                [
+                    (
+                        item.path,
+                        item.remote_id,
+                        item.remote_md5,
+                        item.remote_size,
+                        item.remote_modified_time,
+                        item.deleted_at,
+                    )
+                    for item in tombstones
+                ],
+            )
+            self.db.executemany(
+                "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                list(meta.items()),
+            )
+        self.incremental_vacuum(200)
+
 
 def _json_dataclass(value: object | None) -> str | None:
     if value is None:

@@ -13,11 +13,15 @@ from .inventory import (
     apply_local_fs_event,
     apply_remote_changes,
     child_item_to_entry,
+    drop_local_tree,
     drop_remote_ids,
+    drop_remote_tree,
     local_entry_from_path,
     remote_from_api_item,
+    rewrite_remote_tree_paths,
     scan_local,
     sync_path_allowed,
+    upsert_remote_entries,
     upsert_remote_entry,
 )
 from .kernel import (
@@ -38,6 +42,7 @@ from .kernel import (
 from .models import DeleteTombstone, LocalEntry, RemoteEntry, SyncRecord
 from .planner import (
     checkpoint_local_entries,
+    path_in_deleted_set,
     record_from_pair,
     records_from_executed,
     summarize,
@@ -54,6 +59,10 @@ class StopRequested(RuntimeError):
 RECONCILE_SECONDS = 1800
 GET_MISSING_LIMIT = 40
 DISCOVER_FOLDER_LIMIT = 80
+RECENT_DELETE_TTL_SECONDS = 7 * 86400
+RECENT_DELETE_MAX_ENTRIES = 5000
+SELF_WRITE_SUPPRESS_SECONDS = 2.0
+INTERNAL_DELETE_SUPPRESS_SECONDS = 5.0
 
 
 class SyncEngine:
@@ -71,8 +80,10 @@ class SyncEngine:
         self.next_reconcile = 0.0
         self.recent_activity: list[dict] = []
         self.busy_paths: set[str] = set()
+        self._busy_until: dict[str, float] = {}
+        self._internal_deletes: dict[str, float] = {}
         self.recent_local_creates: set[str] = set()
-        self.recent_local_deletes: set[str] = set()
+        self.recent_local_deletes: dict[str, float] = {}
         self.removed_remote_ids: set[str] = set()
         self.changed_remote_ids: set[str] = set()
         self.confirmed_missing_ids: set[str] = set()
@@ -112,11 +123,7 @@ class SyncEngine:
             self.tombstones = state.get_delete_tombstones()
             self.changes_token = state.get_meta("changes_page_token")
             self.paired = is_paired(state.get_meta(PAIRED_META_KEY), self.records)
-            try:
-                recent_deletes = json.loads(state.get_meta("recent_local_deletes") or "[]")
-                self.recent_local_deletes = {str(item) for item in recent_deletes}
-            except (TypeError, json.JSONDecodeError):
-                self.recent_local_deletes = set()
+            self.recent_local_deletes = self._load_recent_local_deletes(state.get_meta("recent_local_deletes"))
             try:
                 self.discover_cursor = int(state.get_meta(DISCOVER_CURSOR_META) or "0")
             except ValueError:
@@ -239,37 +246,109 @@ class SyncEngine:
         self._raise_if_stop()
         return self._plan_and_apply(write_status)
 
+    def _load_recent_local_deletes(self, raw_value: str | None) -> dict[str, float]:
+        now = time.time()
+        cutoff = now - RECENT_DELETE_TTL_SECONDS
+        out: dict[str, float] = {}
+        if not raw_value:
+            return out
+        try:
+            parsed = json.loads(raw_value)
+        except (TypeError, json.JSONDecodeError):
+            return out
+        if isinstance(parsed, dict):
+            items = parsed.items()
+        elif isinstance(parsed, list):
+            items = ((str(path), now) for path in parsed)
+        else:
+            return out
+        for path, ts in items:
+            rel = str(path).strip("/")
+            if not rel:
+                continue
+            if not sync_path_allowed(
+                rel,
+                self.config.ignore_patterns,
+                self.config.selective_sync_paths,
+                self.config.excluded_sync_paths,
+            ):
+                continue
+            try:
+                stamp = float(ts)
+            except (TypeError, ValueError):
+                stamp = now
+            if stamp >= cutoff:
+                out[rel] = stamp
+        return out
+
+    def _prune_recent_local_deletes(self) -> None:
+        cutoff = time.time() - RECENT_DELETE_TTL_SECONDS
+        for path, ts in list(self.recent_local_deletes.items()):
+            if ts < cutoff:
+                self.recent_local_deletes.pop(path, None)
+        if len(self.recent_local_deletes) > RECENT_DELETE_MAX_ENTRIES:
+            newest = sorted(self.recent_local_deletes.items(), key=lambda kv: kv[1])[-RECENT_DELETE_MAX_ENTRIES:]
+            self.recent_local_deletes = dict(newest)
+
     def _apply_events(self, events: list[FsEvent]) -> bool:
         dirty = False
+        mono_now = time.monotonic()
+        self._busy_until = {p: exp for p, exp in self._busy_until.items() if exp > mono_now}
+        self._internal_deletes = {p: exp for p, exp in self._internal_deletes.items() if exp > mono_now}
         for event in events:
             if event.overflow:
                 continue
-            # Never drop deletes: a user delete during a download pass must
-            # still trash the bound Drive ID. Skip only writes we caused.
-            if event.kind not in {"deleted"} and (
-                event.path in self.busy_paths or (event.src_path or "") in self.busy_paths
-            ):
-                continue
+            rel = (event.path or "").strip("/")
+            src = (event.src_path or "").strip("/") or None
+            if event.kind == "deleted" and rel:
+                # Ignore inotify deletes caused by our own local_delete -> .catsync/trash moves.
+                if rel in self._internal_deletes or path_in_deleted_set(rel, self._internal_deletes):
+                    continue
+                if not sync_path_allowed(
+                    rel,
+                    self.config.ignore_patterns,
+                    self.config.selective_sync_paths,
+                    self.config.excluded_sync_paths,
+                ):
+                    continue
+            elif event.kind != "deleted":
+                # Suppress echo events caused by our own downloads/local_moves unless
+                # the file actually changed on disk since we wrote it.
+                if rel in self.busy_paths or (src or "") in self.busy_paths:
+                    continue
+                if rel in self._busy_until:
+                    prev = self.local_by_path.get(rel)
+                    current = local_entry_from_path(
+                        self.config.sync_root,
+                        rel,
+                        self.config.hash_limit_bytes,
+                        self.local_by_path,
+                        self.config.sync_symlinks,
+                    )
+                    if prev is not None and current is not None and prev.size == current.size and prev.mtime_ns == current.mtime_ns:
+                        continue
+                    self._busy_until.pop(rel, None)
             apply_local_fs_event(
                 self.config.sync_root,
                 event.kind,
-                event.path,
+                rel,
                 self.local_by_path,
                 self.config.hash_limit_bytes,
                 self.config.sync_symlinks,
-                event.src_path,
+                src,
                 ignore_patterns=self.config.ignore_patterns,
                 selective_sync_paths=self.config.selective_sync_paths,
                 excluded_sync_paths=self.config.excluded_sync_paths,
             )
             self.pending_events.append(
-                KernelEvent(event.kind, event.path, src_path=event.src_path, is_dir=event.is_dir)
+                KernelEvent(event.kind, rel, src_path=src, is_dir=event.is_dir)
             )
-            if event.kind in {"created", "moved"} and event.path:
-                self.recent_local_creates.add(event.path)
-            if event.kind == "deleted" and event.path:
-                self.recent_local_creates.discard(event.path)
-                self.recent_local_deletes.add(event.path)
+            if event.kind in {"created", "moved"} and rel:
+                self.recent_local_creates.add(rel)
+                self.recent_local_deletes.pop(rel, None)
+            if event.kind == "deleted" and rel:
+                self.recent_local_creates.discard(rel)
+                self.recent_local_deletes[rel] = time.time()
             dirty = True
         return dirty
 
@@ -295,7 +374,6 @@ class SyncEngine:
             live_ids = {item.id for item in self.remote_entries if not item.trashed}
             self.removed_remote_ids.update(record.remote_id for record in self.records if record.remote_id not in live_ids)
             self.changed_remote_ids.update(live_ids)
-            self._persist_changes_token()
             return
         changed_ids = set()
         for change in changes:
@@ -316,21 +394,6 @@ class SyncEngine:
         self.changed_remote_ids.update(changed_ids - removed_ids)
         if new_token:
             self.changes_token = new_token
-        self._persist_changes_token()
-
-    def _persist_changes_token(self) -> None:
-        """Persist the Changes page token as soon as it advances.
-
-        If the daemon dies between the pull and the next full persist, the
-        token is already safe and changes are not replayed or lost.
-        """
-        if not self.changes_token:
-            return
-        state = State(self.config.db_path)
-        try:
-            state.set_meta("changes_page_token", self.changes_token)
-        finally:
-            state.close()
 
     def _confirm_missing_bound_ids(self) -> None:
         assert self.drive is not None
@@ -354,24 +417,25 @@ class SyncEngine:
                 self.removed_remote_ids.add(record.remote_id)
                 continue
             found.append(remote_from_api_item(item, record.remote_path))
-        for entry in found:
-            self.remote_entries = upsert_remote_entry(self.remote_entries, entry)
+        if found:
+            self.remote_entries = upsert_remote_entries(self.remote_entries, found)
         if self.confirmed_missing_ids:
             self.remote_entries = drop_remote_ids(self.remote_entries, self.confirmed_missing_ids)
 
     def _confirm_bound_local_paths(self) -> set[str]:
         """Gebundene Pfade, die auf der Platte fehlen.
 
-        Nur Pfade mit einem echten vorherigen inotify-DELETE gelten als
-        geloescht (remote_trash). Alle anderen fehlenden Pfade werden von
-        plan_bound_objects wiederhergestellt (download_create). Damit kann
-        ein Kaskaden-Move oder eine unvollstaendige lokale Kopie keine
-        Drive-Dateien loeschen, echte User-Deletes ueberleben aber auch
-        einen Daemon-Neustart (die Menge wird in meta persistiert).
+        Nur Pfade mit einem echten vorherigen inotify-DELETE (oder geloeschtem
+        Elternordner) gelten als geloescht (remote_trash). Pfade, die gerade in
+        inotify._pending_moves liegen (z.B. GUI-Papierkorb), werden kurz
+        uebersprungen, damit keine 0.35s-Race-Wiederherstellung passiert.
         """
         root = self.config.sync_root.expanduser().resolve()
+        pending_moves = self.watcher.pending_move_paths() if self.watcher is not None else set()
         missing: list[str] = []
         for record in self.records:
+            if pending_moves and path_in_deleted_set(record.local_path, pending_moves):
+                continue
             target = root / record.local_path
             try:
                 target.lstat()
@@ -391,7 +455,7 @@ class SyncEngine:
                 )
                 if entry is not None:
                     self.local_by_path[record.local_path] = entry
-        return {path for path in missing if path in self.recent_local_deletes}
+        return {path for path in missing if path_in_deleted_set(path, self.recent_local_deletes)}
 
     def _discover_bound_folder_children(self) -> None:
         """Find new Drive IDs under already-bound folders.
@@ -410,6 +474,7 @@ class SyncEngine:
             cursor=self.discover_cursor,
             listed_empty_ids=self.listed_empty_ids,
         )
+        discovered: list[RemoteEntry] = []
         for record in chosen:
             if self._stopped():
                 break
@@ -446,11 +511,14 @@ class SyncEngine:
                     continue
                 if entry.id not in remote_by_id:
                     self.changed_remote_ids.add(entry.id)
-                self.remote_entries = upsert_remote_entry(self.remote_entries, entry)
+                discovered.append(entry)
                 remote_by_id[entry.id] = entry
+        if discovered:
+            self.remote_entries = upsert_remote_entries(self.remote_entries, discovered)
 
     def _plan_and_apply(self, write_status: Callable) -> dict[str, int]:
         assert self.drive is not None
+        self._prune_recent_local_deletes()
         self.records = [
             record
             for record in self.records
@@ -469,12 +537,14 @@ class SyncEngine:
         ]
         gone = self._confirm_bound_local_paths()
         if gone:
-            self.recent_local_deletes |= gone
+            now = time.time()
             for path in sorted(gone):
+                self.recent_local_deletes.setdefault(path, now)
                 self.pending_events.append(KernelEvent("deleted", path))
         local_entries = list(self.local_by_path.values())
         events = list(self.pending_events)
         self.pending_events = []
+        recent_delete_paths = set(self.recent_local_deletes)
         if not self.paired:
             self.records, actions = pair_once(
                 local_entries,
@@ -510,6 +580,8 @@ class SyncEngine:
                     local_by_path=self.local_by_path,
                     records=self.records,
                     conflict_policy=self.config.conflict_policy,
+                    recent_local_deletes=recent_delete_paths,
+                    tombstones=self.tombstones,
                 ),
                 plan_new_remote_ids(
                     self.remote_entries,
@@ -517,6 +589,8 @@ class SyncEngine:
                     self.local_by_path,
                     new_ids=new_ids,
                     conflict_policy=self.config.conflict_policy,
+                    recent_local_deletes=recent_delete_paths,
+                    tombstones=self.tombstones,
                 ),
                 plan_bound_objects(
                     self.records,
@@ -524,9 +598,12 @@ class SyncEngine:
                     self.remote_entries,
                     removed_ids=self.removed_remote_ids,
                     confirmed_missing_ids=self.confirmed_missing_ids,
-                    recent_local_deletes=self.recent_local_deletes,
+                    recent_local_deletes=recent_delete_paths,
+                    tombstones=self.tombstones,
                     conflict_policy=self.config.conflict_policy,
                 ),
+                records=self.records,
+                local_by_path=self.local_by_path,
             )
         write_status(
             summarize(actions),
@@ -584,9 +661,117 @@ class SyncEngine:
                 )
             finally:
                 self.busy_paths = set()
+
+            mono_now = time.monotonic()
+            for marker in result.executed:
+                if marker.startswith(("download_create:", "download_update:")):
+                    self._busy_until[marker.split(":", 1)[1]] = mono_now + SELF_WRITE_SUPPRESS_SECONDS
+                elif marker.startswith("local_move:"):
+                    parts = marker.split(":", 1)[1].split("->", 1)
+                    if len(parts) == 2:
+                        self._busy_until[parts[1]] = mono_now + SELF_WRITE_SUPPRESS_SECONDS
+                        self._internal_deletes[parts[0]] = mono_now + INTERNAL_DELETE_SUPPRESS_SECONDS
+                elif marker.startswith("local_delete:"):
+                    self._internal_deletes[marker.split(":", 1)[1]] = mono_now + INTERNAL_DELETE_SUPPRESS_SECONDS
+
             self._bind_created(result.created)
+
+            updated_remote: dict[str, RemoteEntry] = {}
+            for path, item in result.updated.items():
+                if item.get("id"):
+                    updated_remote[path] = remote_from_api_item(item, path)
+            if updated_remote:
+                self.remote_entries = upsert_remote_entries(self.remote_entries, updated_remote.values())
+
+            moved_remote: dict[str, RemoteEntry] = {}
+            executed_set = set(result.executed)
+            for action in actions:
+                if action.action in {"remote_move", "local_move"} and action.source_path and action.target_path:
+                    marker = f"{action.action}:{action.source_path}->{action.target_path}"
+                    if marker not in executed_set:
+                        continue
+                    self.remote_entries = rewrite_remote_tree_paths(
+                        self.remote_entries, action.source_path, action.target_path
+                    )
+                    if action.action == "local_move":
+                        drop_local_tree(self.local_by_path, action.source_path)
+                        apply_local_fs_event(
+                            self.config.sync_root,
+                            "created",
+                            action.target_path,
+                            self.local_by_path,
+                            self.config.hash_limit_bytes,
+                            self.config.sync_symlinks,
+                            ignore_patterns=self.config.ignore_patterns,
+                            selective_sync_paths=self.config.selective_sync_paths,
+                            excluded_sync_paths=self.config.excluded_sync_paths,
+                        )
+            for path, item in result.moved.items():
+                if item.get("id"):
+                    moved_remote[path] = remote_from_api_item(item, path)
+            if moved_remote:
+                self.remote_entries = upsert_remote_entries(self.remote_entries, moved_remote.values())
+
             local_after = self._stat_executed_local_paths(result.executed)
-            self.records = records_from_executed(self.records, actions, result.executed, local_after=local_after)
+            self.local_by_path.update(local_after)
+
+            # Record child tombstones for trashed folders BEFORE records_from_executed removes them
+            extra_child_tombstones: list[DeleteTombstone] = []
+            stamp = int(time.time())
+            for action in actions:
+                if action.action == "remote_trash" and f"remote_trash:{action.path}" in executed_set and action.path:
+                    is_folder = (
+                        (action.remote is not None and action.remote.kind == "folder")
+                        or (action.local is not None and action.local.kind == "folder")
+                    )
+                    if is_folder:
+                        prefix = f"{action.path.strip('/')}/"
+                        for rec in self.records:
+                            if rec.local_path.startswith(prefix) or rec.remote_path.startswith(prefix):
+                                extra_child_tombstones.append(
+                                    DeleteTombstone(
+                                        path=rec.local_path,
+                                        remote_id=rec.remote_id,
+                                        remote_md5=rec.remote_md5 or rec.local_md5,
+                                        remote_size=rec.remote_size or rec.local_size,
+                                        remote_modified_time=rec.remote_modified_time,
+                                        deleted_at=stamp,
+                                    )
+                                )
+
+            self.records = records_from_executed(
+                self.records,
+                actions,
+                result.executed,
+                local_after=local_after,
+                updated_remote=updated_remote,
+                moved_remote=moved_remote,
+            )
+
+            # Immediately drop trashed, locally deleted, and 404-confirmed remote IDs
+            # from remote_entries & records so stale cache cannot resurrect them next tick.
+            all_dead_remote_ids = result.trashed_ids | result.deleted_remote_ids | result.missing_remote_ids
+            if all_dead_remote_ids:
+                self.remote_entries = drop_remote_ids(self.remote_entries, all_dead_remote_ids)
+            for action in actions:
+                if action.action == "remote_trash" and f"remote_trash:{action.path}" in executed_set:
+                    is_folder = (
+                        (action.remote is not None and action.remote.kind == "folder")
+                        or (action.local is not None and action.local.kind == "folder")
+                    )
+                    if is_folder and action.path:
+                        self.remote_entries = drop_remote_tree(self.remote_entries, action.path)
+            if result.missing_remote_ids:
+                self.confirmed_missing_ids.update(result.missing_remote_ids)
+                self.removed_remote_ids.update(result.missing_remote_ids)
+                self.records = [
+                    record
+                    for record in self.records
+                    if record.remote_id not in result.missing_remote_ids or record.local_path in self.local_by_path
+                ]
+            for missing_local in result.missing_local_paths:
+                self.local_by_path.pop(missing_local, None)
+
             still_local = {record.remote_id for record in self.records if record.local_path in self.local_by_path}
             self.removed_remote_ids &= still_local
             self.confirmed_missing_ids &= still_local
@@ -594,17 +779,27 @@ class SyncEngine:
             if removed:
                 self.records = [record for record in self.records if record.remote_id not in removed]
             self.tombstones = tombstones_from_actions(self.tombstones, actions, result.executed)
+            if extra_child_tombstones:
+                tb_by_path = {item.path: item for item in self.tombstones}
+                for item in extra_child_tombstones:
+                    tb_by_path[item.path] = item
+                self.tombstones = list(tb_by_path.values())
             executed_local = checkpoint_local_entries(local_entries, actions, result.executed)
-            self.local_by_path.update({item.path: item for item in executed_local})
+            for item in executed_local:
+                if item.path not in self.local_by_path and item.path not in result.missing_local_paths:
+                    self.local_by_path[item.path] = item
             for marker in result.executed:
-                if marker.startswith("local_delete:") or marker.startswith("remote_trash:"):
+                if marker.startswith("local_delete:"):
                     path = marker.split(":", 1)[1]
-                    if marker.startswith("local_delete:"):
-                        self.local_by_path.pop(path, None)
+                    drop_local_tree(self.local_by_path, path)
             uploaded = {marker.split(":", 1)[1] for marker in result.executed if marker.startswith("upload_create:")}
             self.recent_local_creates -= uploaded
-            trashed = {marker.split(":", 1)[1] for marker in result.executed if marker.startswith("remote_trash:")}
-            self.recent_local_deletes -= trashed
+            trashed_paths = {marker.split(":", 1)[1] for marker in result.executed if marker.startswith("remote_trash:")}
+            for trashed_path in trashed_paths:
+                self.recent_local_deletes.pop(trashed_path, None)
+                prefix = f"{trashed_path.strip('/')}/"
+                for del_path in [p for p in self.recent_local_deletes if p.startswith(prefix)]:
+                    self.recent_local_deletes.pop(del_path, None)
             # Wegen max_actions zurueckgestellte Creates nicht verwerfen:
             # sonst warten ungebundene Dateien bis zum naechsten 30-min-Reconcile.
             for marker in result.skipped:
@@ -620,7 +815,10 @@ class SyncEngine:
                     for action in actions:
                         if action.action == "download_create" and action.path == deferred_path and action.remote_id:
                             self.changed_remote_ids.add(action.remote_id)
-            if any(marker.startswith(("upload_create:", "download_create:", "remote_trash:")) for marker in result.executed):
+            if any(
+                marker.startswith(("upload_create:", "upload_update:", "download_create:", "remote_trash:", "remote_move:"))
+                for marker in result.executed
+            ):
                 self._pull_remote_changes()
             if not self.paired:
                 self.paired = True
@@ -642,16 +840,19 @@ class SyncEngine:
         return summary
 
     def _stat_executed_local_paths(self, executed: list[str]) -> dict[str, LocalEntry]:
-        """Fresh on-disk state for paths we just wrote.
+        """Fresh on-disk state for paths we just wrote or moved.
 
-        Records must reflect the actual file after a download/upload, otherwise
+        Records must reflect the actual file after a download/upload/move, otherwise
         the next tick detects a phantom local change and re-uploads (ping-pong).
         """
-        paths = {
-            marker.split(":", 1)[1]
-            for marker in executed
-            if marker.startswith(("download_create:", "download_update:", "upload_create:", "upload_update:"))
-        }
+        paths: set[str] = set()
+        for marker in executed:
+            if marker.startswith(("download_create:", "download_update:", "upload_create:", "upload_update:")):
+                paths.add(marker.split(":", 1)[1])
+            elif marker.startswith(("local_move:", "remote_move:")):
+                parts = marker.split(":", 1)[1].split("->", 1)
+                if len(parts) == 2 and parts[1]:
+                    paths.add(parts[1])
         out: dict[str, LocalEntry] = {}
         for path in paths:
             entry = local_entry_from_path(
@@ -666,11 +867,12 @@ class SyncEngine:
         return out
 
     def _bind_created(self, created: dict[str, dict]) -> None:
+        new_entries: list[RemoteEntry] = []
         for path, item in created.items():
             if not item.get("id"):
                 continue
             entry = remote_from_api_item(item, path)
-            self.remote_entries = upsert_remote_entry(self.remote_entries, entry)
+            new_entries.append(entry)
             local = self.local_by_path.get(path)
             if local is None:
                 continue
@@ -689,29 +891,33 @@ class SyncEngine:
                         self.pending_events.append(
                             KernelEvent("created", child_path, is_dir=child.kind == "folder")
                         )
+        if new_entries:
+            self.remote_entries = upsert_remote_entries(self.remote_entries, new_entries)
 
     def _persist(self, actions) -> None:
+        self._prune_recent_local_deletes()
+        meta: dict[str, str] = {
+            "last_scan": str(int(time.time())),
+            DISCOVER_CURSOR_META: str(self.discover_cursor),
+            DISCOVER_LISTED_EMPTY_META: json.dumps(sorted(self.listed_empty_ids)),
+            "recent_local_deletes": json.dumps(self.recent_local_deletes, sort_keys=True),
+        }
+        if self.changes_token:
+            meta["changes_page_token"] = self.changes_token
+        if self.paired:
+            meta[PAIRED_META_KEY] = "1"
+        for key, value in summarize(actions).items():
+            meta[f"last_plan_{key}"] = str(value)
         state = State(self.config.db_path)
         try:
-            state.replace_local(list(self.local_by_path.values()))
-            state.replace_remote(self.remote_entries)
-            state.replace_plan(actions)
-            removed = {action.remote_id for action in actions if action.action == "index_remove" and action.remote_id}
-            if removed:
-                state.delete_sync_records(removed)
-            state.upsert_sync_records(self.records)
-            state.replace_delete_tombstones(self.tombstones)
-            if self.changes_token:
-                state.set_meta("changes_page_token", self.changes_token)
-            state.set_meta("last_scan", str(int(time.time())))
-            if self.paired:
-                state.set_meta(PAIRED_META_KEY, "1")
-            state.set_meta(DISCOVER_CURSOR_META, str(self.discover_cursor))
-            state.set_meta(DISCOVER_LISTED_EMPTY_META, json.dumps(sorted(self.listed_empty_ids)))
-            state.set_meta("recent_local_deletes", json.dumps(sorted(self.recent_local_deletes)[-2000:]))
-            for key, value in summarize(actions).items():
-                state.set_meta(f"last_plan_{key}", str(value))
-            state.incremental_vacuum(200)
+            state.persist_snapshot(
+                local_entries=list(self.local_by_path.values()),
+                remote_entries=self.remote_entries,
+                actions=actions,
+                records=self.records,
+                tombstones=self.tombstones,
+                meta=meta,
+            )
         finally:
             state.close()
 

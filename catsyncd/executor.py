@@ -23,6 +23,12 @@ class ExecuteResult:
     skipped: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     created: dict[str, dict] = field(default_factory=dict)
+    updated: dict[str, dict] = field(default_factory=dict)
+    moved: dict[str, dict] = field(default_factory=dict)
+    trashed_ids: set[str] = field(default_factory=set)
+    deleted_remote_ids: set[str] = field(default_factory=set)
+    missing_remote_ids: set[str] = field(default_factory=set)
+    missing_local_paths: set[str] = field(default_factory=set)
 
 
 def execute_plan(
@@ -66,33 +72,58 @@ def execute_plan(
             if action.action == "index_update" or action.action == "index_remove":
                 result.skipped.append(f"{action.action}:{action.path}")
             elif action.action == "download_create":
-                if _download(root, drive, action.remote, replace=False, google_docs_mode=google_docs_mode):
-                    result.executed.append(f"download_create:{action.path}")
-                    executed_count += 1
-                else:
-                    result.skipped.append(f"google_doc_skipped:{action.path}")
+                try:
+                    if _download(root, drive, action.remote, replace=False, google_docs_mode=google_docs_mode):
+                        result.executed.append(f"download_create:{action.path}")
+                        executed_count += 1
+                    else:
+                        result.skipped.append(f"google_doc_skipped:{action.path}")
+                except DriveFileNotFound:
+                    if action.remote_id:
+                        result.missing_remote_ids.add(action.remote_id)
+                    result.skipped.append(f"remote_not_found:{action.path}")
             elif action.action == "download_update":
-                if _download(root, drive, action.remote, replace=True, google_docs_mode=google_docs_mode):
-                    result.executed.append(f"download_update:{action.path}")
-                    executed_count += 1
-                else:
-                    result.skipped.append(f"google_doc_skipped:{action.path}")
+                try:
+                    if _download(root, drive, action.remote, replace=True, google_docs_mode=google_docs_mode):
+                        result.executed.append(f"download_update:{action.path}")
+                        executed_count += 1
+                    else:
+                        result.skipped.append(f"google_doc_skipped:{action.path}")
+                except DriveFileNotFound:
+                    if action.remote_id:
+                        result.missing_remote_ids.add(action.remote_id)
+                    result.skipped.append(f"remote_not_found:{action.path}")
             elif action.action == "upload_create":
                 if action.local is None:
                     raise ExecuteError("upload_create missing local entry")
-                created = _upload_create(root, drive, action.local, remote_folder_ids, remote_by_path)
-                if created:
-                    result.executed.append(f"upload_create:{action.path}")
-                    result.created[action.path] = created
-                    executed_count += 1
+                try:
+                    created = _upload_create(root, drive, action.local, remote_folder_ids, remote_by_path)
+                except FileNotFoundError:
+                    result.missing_local_paths.add(action.path)
+                    result.skipped.append(f"local_missing:{action.path}")
                 else:
-                    result.skipped.append(f"upload_create_deferred:{action.path}")
+                    if created:
+                        result.executed.append(f"upload_create:{action.path}")
+                        result.created[action.path] = created
+                        executed_count += 1
+                    else:
+                        result.skipped.append(f"upload_create_deferred:{action.path}")
             elif action.action == "upload_update":
                 if action.local is None or action.remote_id is None:
                     raise ExecuteError("upload_update missing local entry or remote id")
-                _upload_update(root, drive, action.local, action.remote_id)
-                result.executed.append(f"upload_update:{action.path}")
-                executed_count += 1
+                try:
+                    updated = _upload_update(root, drive, action.local, action.remote_id)
+                except FileNotFoundError:
+                    result.missing_local_paths.add(action.path)
+                    result.skipped.append(f"local_missing:{action.path}")
+                except DriveFileNotFound:
+                    result.missing_remote_ids.add(action.remote_id)
+                    result.skipped.append(f"remote_not_found:{action.path}")
+                else:
+                    if isinstance(updated, dict) and updated.get("id"):
+                        result.updated[action.path] = updated
+                    result.executed.append(f"upload_update:{action.path}")
+                    executed_count += 1
             elif action.action == "local_move":
                 _local_move(root, action.source_path, action.target_path)
                 result.executed.append(f"local_move:{action.source_path}->{action.target_path}")
@@ -102,15 +133,26 @@ def execute_plan(
                     raise ExecuteError("remote_move missing remote id or target path")
                 remote = remote_by_id.get(action.remote_id)
                 if remote is None:
-                    raise ExecuteError(f"remote_move target no longer exists: {action.remote_id}")
-                _remote_move(drive, action.remote_id, action.target_path, remote, remote_folder_ids)
-                result.executed.append(f"remote_move:{action.source_path}->{action.target_path}")
-                executed_count += 1
+                    result.missing_remote_ids.add(action.remote_id)
+                    result.skipped.append(f"remote_not_found:{action.path}")
+                else:
+                    try:
+                        moved = _remote_move(drive, action.remote_id, action.target_path, remote, remote_folder_ids)
+                    except DriveFileNotFound:
+                        result.missing_remote_ids.add(action.remote_id)
+                        result.skipped.append(f"remote_not_found:{action.path}")
+                    else:
+                        if isinstance(moved, dict) and moved.get("id"):
+                            result.moved[action.target_path] = moved
+                        result.executed.append(f"remote_move:{action.source_path}->{action.target_path}")
+                        executed_count += 1
             elif action.action == "local_delete":
                 if not allow_deletes:
                     result.skipped.append(f"local_delete_blocked:{action.path}")
                 else:
                     _local_trash(root, action.path)
+                    if action.remote_id:
+                        result.deleted_remote_ids.add(action.remote_id)
                     result.executed.append(f"local_delete:{action.path}")
                     executed_count += 1
             elif action.action == "remote_trash":
@@ -121,6 +163,7 @@ def execute_plan(
                         drive.trash_file(action.remote_id)
                     except DriveFileNotFound:
                         pass
+                    result.trashed_ids.add(action.remote_id)
                     result.executed.append(f"remote_trash:{action.path}")
                     executed_count += 1
             elif action.action == "conflict_copy_local":
@@ -257,10 +300,10 @@ def _upload_create(
     raise ExecuteError(f"unsupported local kind for upload: {local.kind}")
 
 
-def _upload_update(root: Path, drive: DriveClient, local: LocalEntry, remote_id: str) -> None:
+def _upload_update(root: Path, drive: DriveClient, local: LocalEntry, remote_id: str) -> dict | None:
     if local.kind != "file":
-        return
-    drive.update_file_content(remote_id, _safe_target(root, local.path))
+        return None
+    return drive.update_file_content(remote_id, _safe_target(root, local.path))
 
 
 def _local_move(root: Path, source_path: str | None, target_path: str | None) -> None:
@@ -282,16 +325,17 @@ def _remote_move(
     target_path: str,
     remote: RemoteEntry,
     remote_folder_ids: dict[str, str],
-) -> None:
+) -> dict:
     parent_path, name = _split_parent(target_path)
     parent_id = _ensure_remote_folder_path(drive, parent_path, remote_folder_ids)
     remove_parents = list(remote.parents) or ["root"]
-    drive.move_file(remote_id, name, parent_id, remove_parents)
+    return drive.move_file(remote_id, name, parent_id, remove_parents)
 
 
 def _local_trash(root: Path, rel_path: str) -> None:
-    source = _safe_target(root, rel_path)
-    if not source.exists():
+    raw_source = root / rel_path
+    source = _safe_link_path(root, rel_path) if raw_source.is_symlink() else _safe_target(root, rel_path)
+    if not source.exists() and not source.is_symlink():
         return
     target = root / ".catsync" / "trash" / time.strftime("%Y%m%d-%H%M%S") / rel_path
     target.parent.mkdir(parents=True, exist_ok=True)

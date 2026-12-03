@@ -188,6 +188,8 @@ class DriveClient:
                 return response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")
+            if exc.code == 404:
+                raise DriveFileNotFound(f"Drive download not found: {detail}") from exc
             raise DriveError(f"Drive download HTTP {exc.code}: {detail}") from exc
 
     def download_to_file(self, file_id: str, dest: Path, *, chunk_size: int = 1024 * 1024) -> str:
@@ -213,6 +215,8 @@ class DriveClient:
             return md5.hexdigest()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")
+            if exc.code == 404:
+                raise DriveFileNotFound(f"Drive download not found: {detail}") from exc
             raise DriveError(f"Drive download HTTP {exc.code}: {detail}") from exc
 
     def iter_changes(self, page_token: str) -> Iterator[dict[str, Any] | dict[str, str]]:
@@ -322,6 +326,8 @@ class DriveClient:
                 return json.loads(response.read().decode())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")
+            if exc.code == 404:
+                raise DriveFileNotFound(f"Drive multipart upload {method} not found: {detail}") from exc
             raise DriveError(f"Drive multipart upload {method} HTTP {exc.code}: {detail}") from exc
 
     def _resumable_upload(
@@ -394,6 +400,8 @@ class DriveClient:
                 return location
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")
+            if exc.code == 404:
+                raise DriveFileNotFound(f"Drive upload session {method} not found: {detail}") from exc
             raise DriveError(f"Drive upload session {method} HTTP {exc.code}: {detail}") from exc
 
     def _put_resumable_chunk(self, session_uri: str, chunk: bytes, content_range: str, mime_type: str, start: int = 0) -> "_ChunkResponse":

@@ -40,6 +40,7 @@ _WATCH_MASK = (
 _EVENT_FMT = "iIII"
 _EVENT_SIZE = struct.calcsize(_EVENT_FMT)
 _SKIP_DIR_NAMES = {".catsync", ".git", "__pycache__", ".venv", "venv", "node_modules"}
+_PENDING_MOVE_EXPIRE_SECONDS = 0.35
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,7 @@ class InotifyWatcher:
         self._wd_to_dir: dict[int, Path] = {}
         self._dir_to_wd: dict[Path, int] = {}
         self._pending_moves: dict[int, tuple[Path, bool, float]] = {}
+        self._pending_lock = threading.Lock()
         self._libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
         self._libc.inotify_init1.restype = ctypes.c_int
         self._libc.inotify_add_watch.restype = ctypes.c_int
@@ -96,13 +98,17 @@ class InotifyWatcher:
 
     def add_tree(self, path: Path) -> int:
         added = 0
-        path = path.resolve()
+        if path.is_symlink():
+            return 0
+        path = Path(os.path.normpath(str(path)))
         for dirpath, dirnames, _filenames in os.walk(path, followlinks=False):
             current = Path(dirpath)
             rel = self._rel(current)
             keep: list[str] = []
             for name in dirnames:
                 if name in _SKIP_DIR_NAMES:
+                    continue
+                if (current / name).is_symlink():
                     continue
                 child_rel = f"{rel}/{name}".strip("/") if rel else name
                 if self.allowed(child_rel):
@@ -116,7 +122,9 @@ class InotifyWatcher:
         return added
 
     def add_dir(self, path: Path) -> bool:
-        path = path.resolve()
+        if path.is_symlink():
+            return False
+        path = Path(os.path.normpath(str(path)))
         if path in self._dir_to_wd:
             return False
         wd = int(self._libc.inotify_add_watch(self.fd, os.fsencode(str(path)), _WATCH_MASK))
@@ -143,6 +151,12 @@ class InotifyWatcher:
     def has_events(self) -> bool:
         return not self.events.empty()
 
+    def pending_move_paths(self) -> set[str]:
+        """Return relative paths currently awaiting a MOVED_TO pair (e.g. GUI trash)."""
+        with self._pending_lock:
+            items = list(self._pending_moves.values())
+        return {rel for src, _is_dir, _ts in items if (rel := self._rel(src))}
+
     def drain(self) -> list[FsEvent]:
         items: list[FsEvent] = []
         while True:
@@ -152,16 +166,20 @@ class InotifyWatcher:
                 return items
 
     def _rel(self, path: Path) -> str:
-        try:
-            rel = path.resolve().relative_to(self.root).as_posix()
-        except ValueError:
+        # Never call path.resolve(): that follows symlinks outside or across sync_root.
+        norm = os.path.normpath(os.path.abspath(str(path)))
+        root_str = str(self.root)
+        if norm == root_str:
             return ""
-        return "" if rel == "." else rel
+        prefix = root_str.rstrip(os.sep) + os.sep
+        if not norm.startswith(prefix):
+            return ""
+        return norm[len(prefix) :].replace(os.sep, "/")
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                ready, _wp, _xp = select.select([self.fd], [], [], 0.5)
+                ready, _wp, _xp = select.select([self.fd], [], [], 0.2)
             except (OSError, ValueError):
                 return
             self._expire_pending_moves()
@@ -182,13 +200,18 @@ class InotifyWatcher:
         # des Watch-Baums und kommt nie an. Ohne Ablauf wuerde die Datei
         # unbemerkt fehlen und spaeter aus Drive wiederhergestellt werden.
         now = time.monotonic()
-        for cookie, (src, is_dir, ts) in list(self._pending_moves.items()):
-            if now - ts > 2.0:
-                del self._pending_moves[cookie]
-                rel = self._rel(src)
+        expired: list[tuple[Path, bool]] = []
+        with self._pending_lock:
+            for cookie, (src, is_dir, ts) in list(self._pending_moves.items()):
+                if now - ts > _PENDING_MOVE_EXPIRE_SECONDS:
+                    del self._pending_moves[cookie]
+                    expired.append((src, is_dir))
+        for src, is_dir in expired:
+            rel = self._rel(src)
+            if rel and self.allowed(rel):
                 self.events.put(FsEvent("deleted", rel, is_dir=is_dir))
-                if is_dir:
-                    self.remove_dir(src)
+            if is_dir:
+                self.remove_dir(src)
 
     def _handle(self, raw: _RawEvent) -> None:
         if raw.mask & IN_Q_OVERFLOW:
@@ -200,7 +223,20 @@ class InotifyWatcher:
         is_dir = bool(raw.mask & IN_ISDIR)
         target = directory / raw.name if raw.name else directory
         rel = self._rel(target)
-        if rel and not self.allowed(rel) and not (raw.mask & (IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF)):
+        if rel and not self.allowed(rel):
+            # Ignored/excluded paths (logs, temp files, excluded dirs) must never
+            # pollute recent_local_deletes or trigger sync ticks. If a watched
+            # directory is moved to an ignored path, clean up its pending move.
+            if raw.mask & IN_MOVED_TO:
+                with self._pending_lock:
+                    src = self._pending_moves.pop(raw.cookie, None)
+                if src is not None:
+                    src_path, src_is_dir, _ts = src
+                    src_rel = self._rel(src_path)
+                    if src_rel and self.allowed(src_rel):
+                        self.events.put(FsEvent("deleted", src_rel, is_dir=src_is_dir))
+                    if src_is_dir:
+                        self.remove_dir(src_path)
             return
         if raw.mask & IN_CREATE and is_dir:
             self.add_tree(target)
@@ -212,10 +248,12 @@ class InotifyWatcher:
                 self.events.put(FsEvent("deleted", rel, is_dir=True))
             return
         if raw.mask & IN_MOVED_FROM:
-            self._pending_moves[raw.cookie] = (target, is_dir, time.monotonic())
+            with self._pending_lock:
+                self._pending_moves[raw.cookie] = (target, is_dir, time.monotonic())
             return
         if raw.mask & IN_MOVED_TO:
-            src = self._pending_moves.pop(raw.cookie, None)
+            with self._pending_lock:
+                src = self._pending_moves.pop(raw.cookie, None)
             if src is not None:
                 src_path, _src_is_dir, _ts = src
                 self.events.put(FsEvent("moved", rel, src_path=self._rel(src_path), is_dir=is_dir))

@@ -12,17 +12,19 @@ listings never shrink the object index. No event ⇒ no leftover action.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Iterable
 
-from .models import LocalEntry, PlanAction, RemoteEntry, SyncRecord
+from .models import DeleteTombstone, LocalEntry, PlanAction, RemoteEntry, SyncRecord
 from .planner import (
     _local_changed,
     _plan_record,
     _plan_untracked_pair,
     _remote_changed,
+    path_in_deleted_set,
     record_from_pair,
+    tombstone_blocks_download,
 )
 
 
@@ -112,9 +114,16 @@ def plan_local_events(
     conflict_policy: str = "keep_both",
 ) -> list[PlanAction]:
     """inotify → actions. Unbound leftover paths with no create are ignored."""
-    remote_by_path = {item.path: item for item in remote_entries if not item.trashed}
-    record_by_local = {item.local_path: item for item in records}
-    record_by_id = {item.remote_id: item for item in records}
+    remote_list = [item for item in remote_entries if not item.trashed]
+    remote_by_id = {item.id: item for item in remote_list}
+    remotes_by_path: dict[str, list[RemoteEntry]] = defaultdict(list)
+    for item in remote_list:
+        remotes_by_path[item.path].append(item)
+    records_by_local: dict[str, list[SyncRecord]] = defaultdict(list)
+    record_by_id: dict[str, SyncRecord] = {}
+    for item in records:
+        records_by_local[item.local_path].append(item)
+        record_by_id[item.remote_id] = item
     actions: list[PlanAction] = []
     seen: set[tuple[str, str]] = set()
 
@@ -129,26 +138,68 @@ def plan_local_events(
         seen.add(key)
 
         if event.kind == "deleted" and path:
-            record = record_by_local.get(path)
-            if record is None:
-                continue
-            remote = remote_by_path.get(record.remote_path)
-            actions.append(
-                PlanAction(
-                    "remote_trash",
-                    record.remote_path,
-                    "inotify delete on bound path",
-                    local_by_path.get(path),
-                    remote,
-                    remote_id=record.remote_id,
+            trashed_ids: set[str] = set()
+            matched_records = records_by_local.get(path, [])
+            for record in matched_records:
+                if record.remote_id in trashed_ids:
+                    continue
+                trashed_ids.add(record.remote_id)
+                remote = remote_by_id.get(record.remote_id) or (remotes_by_path.get(record.remote_path) or [None])[0]
+                actions.append(
+                    PlanAction(
+                        "remote_trash",
+                        record.remote_path,
+                        "inotify delete on bound path",
+                        local_by_path.get(path),
+                        remote,
+                        remote_id=record.remote_id,
+                    )
                 )
-            )
+            # Also trash duplicate remote copies claiming the exact same path,
+            # otherwise deleting once leaves the 2nd Drive ID alive and resurrects it.
+            for remote in remotes_by_path.get(path, []):
+                if remote.id in trashed_ids:
+                    continue
+                trashed_ids.add(remote.id)
+                actions.append(
+                    PlanAction(
+                        "remote_trash",
+                        remote.path,
+                        "inotify delete on duplicate remote path",
+                        local_by_path.get(path),
+                        remote,
+                        remote_id=remote.id,
+                    )
+                )
+            # If a deleted directory had no remote folder binding of its own,
+            # trash any bound children under that prefix so they don't resurrect.
+            if event.is_dir and not trashed_ids:
+                prefix = f"{path}/"
+                for child_path, child_records in records_by_local.items():
+                    if not child_path.startswith(prefix):
+                        continue
+                    for child_rec in child_records:
+                        if child_rec.remote_id in trashed_ids:
+                            continue
+                        trashed_ids.add(child_rec.remote_id)
+                        remote = remote_by_id.get(child_rec.remote_id)
+                        actions.append(
+                            PlanAction(
+                                "remote_trash",
+                                child_rec.remote_path,
+                                "inotify delete on parent folder",
+                                None,
+                                remote,
+                                remote_id=child_rec.remote_id,
+                            )
+                        )
             continue
 
         if event.kind == "moved" and src:
-            record = record_by_local.get(src)
-            if record is not None:
-                remote = next((item for item in remote_entries if item.id == record.remote_id and not item.trashed), None)
+            src_records = records_by_local.get(src, [])
+            if src_records:
+                record = src_records[0]
+                remote = remote_by_id.get(record.remote_id)
                 local = local_by_path.get(path)
                 actions.append(
                     PlanAction(
@@ -172,9 +223,10 @@ def plan_local_events(
             local = local_by_path.get(path)
             if local is None:
                 continue
-            record = record_by_local.get(path)
-            if record is not None:
-                remote = next((item for item in remote_entries if item.id == record.remote_id and not item.trashed), None)
+            path_records = records_by_local.get(path, [])
+            if path_records:
+                record = path_records[0]
+                remote = remote_by_id.get(record.remote_id)
                 if remote is None:
                     actions.append(PlanAction("upload_create", path, "inotify recreate; bound id gone", local=local))
                     continue
@@ -194,9 +246,9 @@ def plan_local_events(
                             )
                         )
                 continue
-            remote_at = remote_by_path.get(path)
-            if remote_at is not None and remote_at.id not in record_by_id:
-                actions.extend(_plan_untracked_pair(path, local, remote_at, conflict_policy))
+            remote_candidates = [r for r in remotes_by_path.get(path, []) if r.id not in record_by_id]
+            if remote_candidates:
+                actions.extend(_plan_untracked_pair(path, local, remote_candidates[0], conflict_policy))
                 continue
             actions.append(PlanAction("upload_create", path, "inotify create", local=local))
             continue
@@ -205,15 +257,16 @@ def plan_local_events(
             local = local_by_path.get(path)
             if local is None:
                 continue
-            record = record_by_local.get(path)
-            if record is None:
-                remote_at = remote_by_path.get(path)
-                if remote_at is not None and remote_at.id not in record_by_id:
-                    actions.extend(_plan_untracked_pair(path, local, remote_at, conflict_policy))
+            path_records = records_by_local.get(path, [])
+            if not path_records:
+                remote_candidates = [r for r in remotes_by_path.get(path, []) if r.id not in record_by_id]
+                if remote_candidates:
+                    actions.extend(_plan_untracked_pair(path, local, remote_candidates[0], conflict_policy))
                 else:
                     actions.append(PlanAction("upload_create", path, "inotify close-write new file", local=local))
                 continue
-            remote = next((item for item in remote_entries if item.id == record.remote_id and not item.trashed), None)
+            record = path_records[0]
+            remote = remote_by_id.get(record.remote_id)
             if remote is None or local.kind != "file":
                 continue
             if _local_changed(record, local):
@@ -243,12 +296,17 @@ def plan_remote_changes(
     local_by_path: dict[str, LocalEntry],
     records: Iterable[SyncRecord],
     conflict_policy: str = "keep_both",
+    recent_local_deletes: Iterable[str] = (),
+    tombstones: Iterable[DeleteTombstone] = (),
 ) -> list[PlanAction]:
     """Changes API → actions for those IDs only."""
     removed = {item for item in removed_ids if item}
     changed = {item for item in changed_ids if item}
     remote_by_id = {item.id: item for item in remote_entries if not item.trashed}
     record_by_id = {item.remote_id: item for item in records}
+    recent_deletes = {path.strip("/") for path in recent_local_deletes if path and path.strip("/")}
+    tombstones_by_id = {item.remote_id: item for item in tombstones if item.remote_id}
+    tombstones_by_path = {item.path: item for item in tombstones if item.path}
     actions: list[PlanAction] = []
 
     for file_id in sorted(removed):
@@ -278,6 +336,8 @@ def plan_remote_changes(
             local_by_path,
             new_ids=new_ids,
             conflict_policy=conflict_policy,
+            recent_local_deletes=recent_deletes,
+            tombstones=tombstones,
         )
     )
 
@@ -288,6 +348,28 @@ def plan_remote_changes(
             continue
         local = local_by_path.get(record.local_path)
         if local is None:
+            if path_in_deleted_set(remote.path, recent_deletes) or path_in_deleted_set(record.local_path, recent_deletes):
+                actions.append(
+                    PlanAction(
+                        "remote_trash",
+                        remote.path,
+                        "local deleted; trash remote despite change event",
+                        None,
+                        remote,
+                        remote_id=remote.id,
+                    )
+                )
+                continue
+            if tombstone_blocks_download(remote, tombstones_by_id, tombstones_by_path):
+                actions.append(
+                    PlanAction(
+                        "index_remove",
+                        record.local_path,
+                        "tombstone blocks resurrection of deleted file",
+                        remote_id=remote.id,
+                    )
+                )
+                continue
             actions.append(
                 PlanAction(
                     "download_create",
@@ -300,7 +382,16 @@ def plan_remote_changes(
             )
             continue
         if _remote_changed(record, remote) or remote.path != record.remote_path:
-            actions.extend(_plan_record(record, local, remote, conflict_policy, removed_remote_ids=removed))
+            actions.extend(
+                _plan_record(
+                    record,
+                    local,
+                    remote,
+                    conflict_policy,
+                    removed_remote_ids=removed,
+                    recent_local_deletes=recent_deletes,
+                )
+            )
 
     return _drop_noop_index(actions)
 
@@ -311,18 +402,27 @@ def plan_new_remote_ids(
     local_by_path: dict[str, LocalEntry],
     new_ids: Iterable[str],
     conflict_policy: str = "keep_both",
+    recent_local_deletes: Iterable[str] = (),
+    tombstones: Iterable[DeleteTombstone] = (),
 ) -> list[PlanAction]:
     """Download (or bind) IDs that the change feed / full list just introduced."""
     wanted = {item for item in new_ids if item}
     if not wanted:
         return []
     known = {item.remote_id for item in records}
+    recent_deletes = {path.strip("/") for path in recent_local_deletes if path and path.strip("/")}
+    tombstones_by_id = {item.remote_id: item for item in tombstones if item.remote_id}
+    tombstones_by_path = {item.path: item for item in tombstones if item.path}
     actions: list[PlanAction] = []
     for remote in remote_entries:
         if remote.trashed or remote.id in known or remote.id not in wanted:
             continue
         local = local_by_path.get(remote.path)
         if local is None:
+            if path_in_deleted_set(remote.path, recent_deletes):
+                continue
+            if tombstone_blocks_download(remote, tombstones_by_id, tombstones_by_path):
+                continue
             actions.append(
                 PlanAction(
                     "download_create",
@@ -345,6 +445,7 @@ def plan_bound_objects(
     removed_ids: Iterable[str] = (),
     confirmed_missing_ids: Iterable[str] = (),
     recent_local_deletes: Iterable[str] = (),
+    tombstones: Iterable[DeleteTombstone] = (),
     conflict_policy: str = "keep_both",
 ) -> list[PlanAction]:
     """Bound IDs only. Unknown (not in cache, not GET-confirmed gone) is a no-op."""
@@ -352,6 +453,8 @@ def plan_bound_objects(
     remote_by_id = {item.id: item for item in remote_entries if not item.trashed}
     gone = {item for item in removed_ids if item} | {item for item in confirmed_missing_ids if item}
     recent_deletes = {path.strip("/") for path in recent_local_deletes if path and path.strip("/")}
+    tombstones_by_id = {item.remote_id: item for item in tombstones if item.remote_id}
+    tombstones_by_path = {item.path: item for item in tombstones if item.path}
     actions: list[PlanAction] = []
 
     for record in records:
@@ -359,10 +462,19 @@ def plan_bound_objects(
         remote = remote_by_id.get(record.remote_id)
         if remote is None and record.remote_id not in gone:
             continue
-        if local is None and remote is not None and (
-            remote.path in recent_deletes or record.local_path in recent_deletes
-        ):
-            continue
+        if local is None and remote is not None:
+            if path_in_deleted_set(remote.path, recent_deletes) or path_in_deleted_set(record.local_path, recent_deletes):
+                continue
+            if tombstone_blocks_download(remote, tombstones_by_id, tombstones_by_path):
+                actions.append(
+                    PlanAction(
+                        "index_remove",
+                        record.local_path,
+                        "tombstone blocks resurrection of deleted file",
+                        remote_id=record.remote_id,
+                    )
+                )
+                continue
         planned = _plan_record(
             record,
             local,
@@ -372,7 +484,10 @@ def plan_bound_objects(
             recent_local_deletes=recent_deletes,
         )
         for action in planned:
-            if action.action == "index_update" and action.reason in {"unchanged", "both sides moved to same path"}:
+            if action.action == "index_update" and action.reason in {
+                "unchanged",
+                "both sides moved to same path",
+            }:
                 continue
             actions.append(action)
 
@@ -492,11 +607,83 @@ def choose_discover_folders(
     return chosen, cursor
 
 
-def coalesce_actions(*groups: Iterable[PlanAction]) -> list[PlanAction]:
-    """Deletes win. Duplicate-path remotes become conflict_review."""
-    actions = [item for group in groups for item in group]
+def coalesce_actions(
+    *groups: Iterable[PlanAction],
+    records: Iterable[SyncRecord] = (),
+    local_by_path: dict[str, LocalEntry] | None = None,
+) -> list[PlanAction]:
+    """Deletes win (including descendants of deleted folders).
+
+    Folder cascade guard: never locally delete a folder that still has
+    surviving local or bound children (or pending uploads inside it);
+    unbind the stale folder ID via index_remove instead.
+    """
+    raw_actions = [item for group in groups for item in group]
+
+    # Guard local_delete on folders BEFORE delete-wins suppression, so a stale
+    # remote folder deletion from plan_remote_changes cannot wipe a folder that
+    # has surviving/new local files inside it.
+    bound_paths = {record.local_path for record in records}
+    local_paths = set(local_by_path) if local_by_path else set()
+    all_child_paths = bound_paths | local_paths
+    deleting_local_paths = {
+        item.path for item in raw_actions if item.action in {"local_delete", "index_remove"}
+    }
+    uploading_paths = {
+        item.path for item in raw_actions if item.action in {"upload_create", "upload_update", "remote_move"}
+    }
+
+    actions: list[PlanAction] = []
+    for action in raw_actions:
+        if (
+            action.action == "local_delete"
+            and action.local is not None
+            and action.local.kind == "folder"
+            and action.path
+        ):
+            prefix = f"{action.path.strip('/')}/"
+            has_surviving_child = any(
+                child.startswith(prefix) and child not in deleting_local_paths
+                for child in all_child_paths
+            )
+            has_pending_upload = any(
+                up == action.path or up.startswith(prefix) for up in uploading_paths
+            )
+            if has_surviving_child or has_pending_upload:
+                actions.append(
+                    PlanAction(
+                        "index_remove",
+                        action.path,
+                        "folder id gone but has surviving children; unbind only",
+                        remote_id=action.remote_id,
+                    )
+                )
+                continue
+        actions.append(action)
+
     delete_ids = {item.remote_id for item in actions if item.action in _DELETE_ACTIONS and item.remote_id}
-    delete_paths = {item.path for item in actions if item.action in _DELETE_ACTIONS}
+    delete_paths = {item.path for item in actions if item.action in _DELETE_ACTIONS and item.path}
+    trashed_folder_paths = {
+        item.path
+        for item in actions
+        if item.action in {"remote_trash", "local_delete"}
+        and item.path
+        and (
+            (item.remote is not None and item.remote.kind == "folder")
+            or (item.local is not None and item.local.kind == "folder")
+        )
+    }
+    moved_folder_paths = set()
+    for item in actions:
+        if item.action in {"remote_move", "local_move"} and (
+            (item.remote is not None and item.remote.kind == "folder")
+            or (item.local is not None and item.local.kind == "folder")
+        ):
+            if item.source_path:
+                moved_folder_paths.add(item.source_path.strip("/"))
+            if item.target_path:
+                moved_folder_paths.add(item.target_path.strip("/"))
+
     kept: list[PlanAction] = []
     seen: set[tuple[str, str, str | None]] = set()
     for action in actions:
@@ -504,7 +691,10 @@ def coalesce_actions(*groups: Iterable[PlanAction]) -> list[PlanAction]:
         if key in seen:
             continue
         if action.action in _CONTENT_ACTIONS and (
-            (action.remote_id and action.remote_id in delete_ids) or action.path in delete_paths
+            (action.remote_id and action.remote_id in delete_ids)
+            or action.path in delete_paths
+            or (trashed_folder_paths and path_in_deleted_set(action.path, trashed_folder_paths))
+            or (moved_folder_paths and path_in_deleted_set(action.path, moved_folder_paths))
         ):
             continue
         seen.add(key)

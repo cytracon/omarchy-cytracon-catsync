@@ -190,14 +190,77 @@ def remote_from_api_item(item: dict, path: str) -> RemoteEntry:
 
 
 def upsert_remote_entry(existing: Iterable[RemoteEntry], entry: RemoteEntry) -> list[RemoteEntry]:
-    by_id = {item.id: item for item in existing if not item.trashed or item.id == entry.id}
-    by_id[entry.id] = entry
-    return sorted((item for item in by_id.values() if not item.trashed), key=lambda item: item.path)
+    return upsert_remote_entries(existing, (entry,))
+
+
+def upsert_remote_entries(existing: Iterable[RemoteEntry], entries: Iterable[RemoteEntry]) -> list[RemoteEntry]:
+    by_id = {item.id: item for item in existing if not item.trashed}
+    for entry in entries:
+        if entry.trashed:
+            by_id.pop(entry.id, None)
+        else:
+            by_id[entry.id] = entry
+    return sorted(by_id.values(), key=lambda item: item.path)
 
 
 def drop_remote_ids(existing: Iterable[RemoteEntry], remote_ids: Iterable[str]) -> list[RemoteEntry]:
     gone = {item for item in remote_ids if item}
     return [item for item in existing if item.id not in gone]
+
+
+def drop_remote_tree(existing: Iterable[RemoteEntry], path: str) -> list[RemoteEntry]:
+    rel = path.strip("/")
+    if not rel:
+        return list(existing)
+    prefix = f"{rel}/"
+    return [item for item in existing if item.path != rel and not item.path.startswith(prefix)]
+
+
+def rewrite_remote_tree_paths(existing: Iterable[RemoteEntry], old_path: str, new_path: str) -> list[RemoteEntry]:
+    old_rel = old_path.strip("/")
+    new_rel = new_path.strip("/")
+    if not old_rel or not new_rel or old_rel == new_rel:
+        return list(existing)
+    old_prefix = f"{old_rel}/"
+    new_name = new_rel.rsplit("/", 1)[-1]
+    out: list[RemoteEntry] = []
+    for item in existing:
+        if item.path == old_rel:
+            out.append(
+                RemoteEntry(
+                    id=item.id,
+                    path=new_rel,
+                    name=new_name,
+                    kind=item.kind,
+                    mime_type=item.mime_type,
+                    parents=item.parents,
+                    trashed=item.trashed,
+                    modified_time=item.modified_time,
+                    md5=item.md5,
+                    size=item.size,
+                    web_view_link=item.web_view_link,
+                )
+            )
+        elif item.path.startswith(old_prefix):
+            updated_path = f"{new_rel}/{item.path[len(old_prefix):]}"
+            out.append(
+                RemoteEntry(
+                    id=item.id,
+                    path=updated_path,
+                    name=item.name,
+                    kind=item.kind,
+                    mime_type=item.mime_type,
+                    parents=item.parents,
+                    trashed=item.trashed,
+                    modified_time=item.modified_time,
+                    md5=item.md5,
+                    size=item.size,
+                    web_view_link=item.web_view_link,
+                )
+            )
+        else:
+            out.append(item)
+    return sorted(out, key=lambda item: item.path)
 
 
 def remote_entry_to_item(entry: RemoteEntry) -> dict:
