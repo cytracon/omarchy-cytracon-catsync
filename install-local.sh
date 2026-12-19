@@ -10,6 +10,10 @@ ICON_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/catsyncd"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/catsyncd"
+ALREADY_INSTALLED=0
+if [[ -e "$BIN_DIR/catsyncd" || -d "$LIB_DIR/catsyncd" ]]; then
+  ALREADY_INSTALLED=1
+fi
 
 echo "==> Catsync (Omarchy / Arch, user-local)"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$LIB_DIR" "$LIB_DIR/icons" "$UNIT_DIR"
@@ -134,14 +138,15 @@ else
   echo "==> Daemon unit installed (starts after Google auth: catsyncd auth)"
 fi
 
-# Bar plugin: status + start/stop. Idempotent if already added from the marketplace.
+# Bar plugin: status + start/stop. Only auto-install on first install; keep user bar state on updates.
 PLUGIN_ID="io.github.cytracon.catsync"
 PLUGIN_URL="https://github.com/cytracon/omarchy-cytracon-bar-catsync.git"
 PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/${PLUGIN_ID}"
 if command -v omarchy >/dev/null 2>&1; then
   if [[ -d "$PLUGIN_DIR" ]]; then
-    omarchy plugin enable "$PLUGIN_ID" --section right >/dev/null 2>&1 || true
-    echo "==> Bar plugin $PLUGIN_ID enabled"
+    echo "==> Bar plugin $PLUGIN_ID already installed (keeping current bar state)"
+  elif (( ALREADY_INSTALLED )); then
+    echo "==> Bar plugin $PLUGIN_ID not installed (skipping on update)"
   elif omarchy plugin add "$PLUGIN_URL" --enable --yes; then
     omarchy bar move "$PLUGIN_ID" --section right >/dev/null 2>&1 || true
     echo "==> Bar plugin $PLUGIN_ID installed"
